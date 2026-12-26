@@ -76,17 +76,17 @@ Metadata:
 Mappings:
   AWSAMIRegionMap:
     AMI:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
     us-east-1:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
     us-west-2:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
     eu-central-1:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
     eu-west-1:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
     ap-southeast-2:
-      DRAGEN: ami-0de1a56afe1c3b0b8
+      DRAGEN: ami-0c6d206482eebb88f
 
 Parameters:
   InstanceType:
