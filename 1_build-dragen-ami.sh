@@ -12,8 +12,10 @@
 #   3. Launch an F2 build instance (f2.6xlarge by default)
 #   4. Copy (or download on-instance) the DRAGEN GPG key + RPMs
 #   5. Import the key, verify RPM signatures, install edico_driver + dragen-aws
-#   6. Create an AMI from the instance and wait until it is available
-#   7. Terminate the build instance and remove the temporary security group
+#   6. Install Docker CE + the Amazon ECS agent (ecs-init) so instances can join
+#      an AWS Batch / ECS cluster (plain Rocky 8 has neither)
+#   7. Create an AMI from the instance and wait until it is available
+#   8. Terminate the build instance and remove the temporary security group
 #
 # NOT automatable (do these first, by hand):
 #   - Download the RPMs/GPG key (or "Get Download Link" URLs) from the
@@ -27,9 +29,9 @@
 # Usage example:
 export REGION=us-east-1
 export KEY_NAME=ec2 KEY_FILE=/storage2/fs1/dspencer/Active/spencerlab/users/dhs/keys/ec2.pem
-export DRAGEN_RPM=./dragen-aws-4.6.2-15.el8.x86_64.rpm
-export DRIVER_RPM=./edico_driver-1.4.9.3-4.6.2.el8.x86_64.rpm
-export GPG_KEY=./RPM-GPG-KEY-DRGN-DRAGEN
+export DRAGEN_RPM=/storage2/fs1/dspencer/Active/spencerlab/apps/dragen/dragen-aws-4.6.2-15.el8.x86_64.rpm
+export DRIVER_RPM=/storage2/fs1/dspencer/Active/spencerlab/apps/dragen/edico_driver-1.4.9.3-4.6.2.el8.x86_64.rpm
+export GPG_KEY=/storage2/fs1/dspencer/Active/spencerlab/apps/dragen/RPM-GPG-KEY-DRGN-DRAGEN
 #   ./build-dragen-ami.sh
 #
 # DRAGEN_RPM / DRIVER_RPM / GPG_KEY may each be a local path OR an https:// URL
@@ -226,6 +228,66 @@ if command -v dragen >/dev/null 2>&1; then
 else
   echo "WARNING: dragen not on PATH (check /opt/edico/bin)"
 fi
+REMOTE
+
+# Phase 3: Docker CE + Amazon ECS agent, so AWS Batch instances can join the
+# compute environment's ECS cluster. AWS Batch appends ECS_CLUSTER=... to
+# /etc/ecs/ecs.config at boot, so it must NOT be set here.
+log "Installing Docker CE and the Amazon ECS agent (for AWS Batch)"
+ssh "${SSH_OPTS[@]}" "$TARGET" "sudo REGION=$REGION STAGE_DIR=$STAGE_DIR bash -s" <<'REMOTE'
+set -euo pipefail
+
+# Docker CE (Docker's EL8 repo works on Rocky 8). --allowerasing replaces any
+# podman/runc/buildah that would conflict with containerd.io.
+dnf install -y dnf-plugins-core iptables
+dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
+dnf install -y --allowerasing docker-ce docker-ce-cli containerd.io
+systemctl enable --now docker
+docker info --format 'Docker {{.ServerVersion}}, cgroup {{.CgroupVersion}}, storage {{.Driver}}'
+
+# Amazon ECS agent init package (same RPM AWS uses for ECS Anywhere on RHEL/CentOS)
+curl -fL --retry 3 -o /tmp/amazon-ecs-init.rpm \
+  "https://s3.${REGION}.amazonaws.com/amazon-ecs-agent-${REGION}/amazon-ecs-init-latest.x86_64.rpm"
+dnf install -y /tmp/amazon-ecs-init.rpm
+rm -f /tmp/amazon-ecs-init.rpm
+
+# Agent settings the ECS-optimized AMI normally provides:
+#  - awslogs driver: Batch jobs log to CloudWatch; without it jobs never get placed
+#  - task IAM roles: the Batch job role (S3 access for Nextflow staging)
+mkdir -p /etc/ecs
+cat > /etc/ecs/ecs.config <<'EOF'
+ECS_AVAILABLE_LOGGING_DRIVERS=["json-file","awslogs"]
+ECS_ENABLE_TASK_IAM_ROLE=true
+ECS_ENABLE_TASK_IAM_ROLE_NETWORK_HOST=true
+ECS_LOGLEVEL=info
+EOF
+systemctl enable ecs
+
+# Start the agent once so ecs-init caches the agent container image in the AMI
+# (faster boots, no download needed at launch). There is no cluster/IAM role
+# here, so registration is expected to fail; we only want the image.
+systemctl start ecs || true
+for i in $(seq 1 30); do
+  docker image inspect amazon/amazon-ecs-agent:latest >/dev/null 2>&1 && break
+  sleep 5
+done
+if docker image inspect amazon/amazon-ecs-agent:latest >/dev/null 2>&1; then
+  echo "ECS agent image cached"
+else
+  echo "WARNING: ECS agent image not cached; it will be downloaded at boot (needs internet/NAT)"
+fi
+systemctl stop ecs || true
+docker rm -f ecs-agent >/dev/null 2>&1 || true
+
+# Clear agent state so each new instance registers fresh
+rm -rf /var/lib/ecs/data/* /var/log/ecs/*
+
+echo "--- Container runtime ---"
+rpm -qa | grep -Ei '^(docker-ce|containerd|amazon-ecs-init)' || true
+systemctl is-enabled docker ecs
+cat /etc/ecs/ecs.config
+getenforce 2>/dev/null || true
+
 # Tidy up before imaging
 rm -rf "$STAGE_DIR"
 dnf clean all
@@ -236,7 +298,7 @@ REMOTE
 log "Creating AMI '$AMI_NAME' (instance will reboot for a consistent image)"
 IMAGE_ID=$(awsr ec2 create-image --instance-id "$INSTANCE_ID" \
   --name "$AMI_NAME" \
-  --description "DRAGEN 4.6 FPGA (BYOL/BioInsight) on $(awsr ec2 describe-images --image-ids "$BASE_AMI_ID" --query "Images[0].Name" --output text)" \
+  --description "DRAGEN 4.6 FPGA (BYOL/BioInsight) + Docker/ECS agent on $(awsr ec2 describe-images --image-ids "$BASE_AMI_ID" --query "Images[0].Name" --output text)" \
   --tag-specifications "ResourceType=image,Tags=[{Key=Name,Value=$AMI_NAME}]" \
                        "ResourceType=snapshot,Tags=[{Key=Name,Value=$AMI_NAME}]" \
   --query ImageId --output text)

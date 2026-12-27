@@ -1,5 +1,5 @@
 export AWS_REGION=us-east-1
-AMI=ami-0c6d206482eebb88f
+AMI=ami-012b32288aea9b5c4
 SUBNET=subnet-60741f3c      # any subnet you can launch into (e.g., the DRAGEN private subnet)
 
 # 1. Launch a temporary instance that prints the libdragen path to the console at boot
